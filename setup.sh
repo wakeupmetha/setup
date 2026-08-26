@@ -6,7 +6,7 @@
 #   ./setup.sh docker shell     # only these sections
 #   ./setup.sh verify           # check what's installed
 #
-# Default:  base docker python fetch speedtest motd shell ssh firewall sshd
+# Default:  base tune docker python fetch speedtest motd shell ssh firewall sshd
 # Opt-in:   warp (cloudflare warp, changes routing)  remnawave (vpn panel CLIs)
 #
 # Env: SSH_EMAIL=you@mail.com   comment on the github key (asked interactively if unset)
@@ -17,6 +17,9 @@
 #      NODE_PUBLIC_PORTS="8443" extra VLESS inbound ports on top of 80/443/2525
 #      NODE_UDP_PORTS="443"     udp inbounds (XHTTP/h3/hysteria only)
 #      SELFSTEAL_PORT=9443      caddy decoy port, checked for leaks (never opened)
+#      XRAY_UNIT=xray           systemd unit to raise LimitNOFILE on ('' to skip)
+#      RESTART_XRAY=1           restart it right away instead of at the next restart
+#      ENABLE_TFO=1             TCP Fast Open on the server side too
 #      UFW_YES=1                enable ufw unattended
 #      VERBOSE=1                full apt output instead of the progress bar
 set -euo pipefail
@@ -100,6 +103,140 @@ base() {
     net-tools iproute2 dnsutils iputils-ping mtr-tiny nmap \
     build-essential pkg-config ufw fail2ban
   # ufw installed but NOT enabled — enabling blind over SSH locks you out.
+}
+
+# --- network tuning -----------------------------------------------------
+# BBR, socket buffers, fd limits. Idempotent: safe on a live server.
+XRAY_UNIT="${XRAY_UNIT-xray}"          # systemd unit to raise LimitNOFILE on ("" skips)
+RESTART_XRAY="${RESTART_XRAY:-0}"      # 1 = restart it so the new limit takes effect now
+ENABLE_TFO="${ENABLE_TFO:-0}"          # 1 = TCP Fast Open on the server side too
+SYSCTL_FILE=/etc/sysctl.d/99-proxy-tuning.conf
+
+tune() {
+  log "network tuning"
+  ok()   { printf '  \033[32mok\033[0m   %s\n' "$*"; }
+  skip() { printf '  \033[33m--\033[0m   %s\n' "$*"; }
+
+  local bbr=0 IFACE cur_qdisc cur_cc conflict f dropin pid
+  grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null \
+    || modprobe tcp_bbr 2>/dev/null || true
+  if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then
+    bbr=1
+    echo tcp_bbr > /etc/modules-load.d/bbr.conf
+    ok "bbr available, module pinned in /etc/modules-load.d/bbr.conf"
+  else
+    warn "bbr unavailable — LXC/OpenVZ container, or missing linux-modules-extra-$(uname -r)"
+  fi
+
+  # containers usually mount /proc/sys read-only; bail out before writing a file
+  # that would only fail on every boot
+  cur_cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+  if [ -z "$cur_cc" ] || ! sysctl -w "net.ipv4.tcp_congestion_control=$cur_cc" >/dev/null 2>&1; then
+    warn "sysctl is read-only here — kernel tuning skipped"
+  else
+    {
+      echo "# Managed by setup.sh (vps-set) — edits get overwritten."
+      if [ "$bbr" = 1 ]; then cat <<'EOF'
+
+# BBR paces on measured bandwidth/RTT instead of reacting to loss, which is
+# what matters on long routes with background packet loss.
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+      fi
+      cat <<'EOF'
+
+# Defaults are too small to fill a long fat pipe: BDP at 100 Mbit/s and 50 ms
+# is ~625 KB.
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+
+# Proxy traffic is bursty; collapsing the window after every idle pause means
+# re-ramping the speed each time.
+net.ipv4.tcp_slow_start_after_idle = 0
+
+# Saves us from MTU black holes when WireGuard/WARP sits in the path.
+net.ipv4.tcp_mtu_probing = 1
+
+net.core.somaxconn = 8192
+net.ipv4.tcp_max_syn_backlog = 8192
+EOF
+      if [ "$ENABLE_TFO" = 1 ]; then cat <<'EOF'
+
+# 3 = client + server. Saves a round trip, but only with clients that send it.
+net.ipv4.tcp_fastopen = 3
+EOF
+      fi
+    } > "$SYSCTL_FILE"
+    if sysctl -p "$SYSCTL_FILE" >/dev/null 2>&1; then
+      ok "$SYSCTL_FILE applied"
+    else
+      warn "some values did not apply — check: sysctl -p $SYSCTL_FILE"
+    fi
+  fi
+
+  # interface from the default route, not the first UP one: on a box with
+  # warp/wg the first UP interface is the tunnel
+  IFACE=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+  if [ -z "$IFACE" ]; then
+    warn "no default route — cannot pick an interface for fq"
+  elif [ "$bbr" = 0 ]; then
+    skip "qdisc left alone, bbr is off"
+  else
+    cur_qdisc=$(tc qdisc show dev "$IFACE" 2>/dev/null | awk 'NR==1{print $2}' || true)
+    if [ "$cur_qdisc" = fq ]; then
+      ok "$IFACE already on fq"
+    # default_qdisc only applies to interfaces brought up after it was set,
+    # so a live interface gets switched by hand
+    elif tc qdisc replace dev "$IFACE" root fq 2>/dev/null; then
+      ok "$IFACE: $cur_qdisc -> fq"
+    else
+      warn "could not switch $IFACE to fq (still $cur_qdisc)"
+    fi
+  fi
+
+  # ours is 99-* so it wins, but a conflicting file is worth knowing about
+  conflict=$(grep -rlE '^\s*net\.core\.default_qdisc' /etc/sysctl.conf /etc/sysctl.d/ \
+    /usr/lib/sysctl.d/ 2>/dev/null | grep -v "$SYSCTL_FILE" || true)
+  [ -n "$conflict" ] && warn "default_qdisc is also set in: $(echo "$conflict" | tr '\n' ' ')"
+
+  # every connection is at least two sockets, every socket a descriptor; on the
+  # default limit xray silently starts dropping connections
+  if [ -z "$XRAY_UNIT" ]; then
+    skip "XRAY_UNIT empty, fd limits skipped"
+  elif ! systemctl cat "${XRAY_UNIT}.service" >/dev/null 2>&1; then
+    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx remnanode; then
+      skip "xray runs in the remnanode container — set nofile via ulimits in its compose"
+    else
+      skip "no ${XRAY_UNIT}.service — set XRAY_UNIT if the unit has another name"
+    fi
+  else
+    dropin="/etc/systemd/system/${XRAY_UNIT}.service.d"
+    mkdir -p "$dropin"
+    printf '[Service]\nLimitNOFILE=65535\n' > "$dropin/limits.conf"
+    systemctl daemon-reload
+    ok "LimitNOFILE=65535 for ${XRAY_UNIT}.service"
+    if [ "$RESTART_XRAY" = 1 ]; then
+      systemctl restart "$XRAY_UNIT" && ok "$XRAY_UNIT restarted" \
+        || warn "restart of $XRAY_UNIT failed"
+    else
+      skip "not restarting — the new limit applies after the next restart"
+    fi
+  fi
+
+  echo
+  printf '  congestion : %s\n' "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '?')"
+  [ -n "$IFACE" ] && printf '  qdisc      : %s (%s)\n' \
+    "$(tc qdisc show dev "$IFACE" 2>/dev/null | awk 'NR==1{print $2}')" "$IFACE"
+  printf '  rmem_max   : %s\n' "$(sysctl -n net.core.rmem_max 2>/dev/null || echo '?')"
+  printf '  tfo        : %s\n' "$(sysctl -n net.ipv4.tcp_fastopen 2>/dev/null || echo '?')"
+  pid=$(systemctl show -p MainPID --value "${XRAY_UNIT:-nope}" 2>/dev/null || true)
+  [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/limits" ] \
+    && printf '  nofile     : %s\n' "$(awk '/Max open files/{print $4}' "/proc/$pid/limits")"
+  # empty until xray reopens its sockets — existing connections keep the old cc
+  printf '  bbr sockets: %s\n' "$(ss -tin 2>/dev/null | grep -c bbr || true)"
 }
 
 # --- docker -------------------------------------------------------------
@@ -1105,6 +1242,7 @@ verify() {
   systemctl is-active --quiet fail2ban && echo "  ok   fail2ban    active" || echo "  --   fail2ban    inactive"
   [ "$(sshd -T 2>/dev/null | awk '/^passwordauthentication /{print $2}')" = no ] \
     && echo "  ok   sshd        password auth off" || echo "  --   sshd        password auth still on"
+  [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = bbr ] \n    && echo "  ok   bbr         congestion control active" || echo "  --   bbr         not active"
   systemctl is-active --quiet wg-quick@warp && echo "  ok   warp        active" || echo "  --   warp        not installed/inactive"
   [ -x /usr/local/bin/remnanode ] && echo "  ok   remnawave   CLIs present" || echo "  --   remnawave   not installed"
   return $rc
@@ -1123,6 +1261,7 @@ steps_of() {
 run() {
   case "$1" in
     base)   base ;;
+    tune)   tune ;;
     docker) docker_install ;;
     python) python_install ;;
     fetch)  fetch_install ;;
@@ -1137,13 +1276,13 @@ run() {
     warp)   warp_install ;;
     remnawave) remnawave_install ;;
     verify) verify ;;
-    *) echo "unknown section: $1 (base docker python fetch speedtest motd shell ssh firewall sshd node crowdsec warp remnawave verify)"; exit 1 ;;
+    *) echo "unknown section: $1 (base tune docker python fetch speedtest motd shell ssh firewall sshd node crowdsec warp remnawave verify)"; exit 1 ;;
   esac
 }
 
 SECTIONS=("$@")
 # firewall/sshd last: they close everything off once the rest is in place
-[ $# -eq 0 ] && SECTIONS=(base docker python fetch speedtest motd shell ssh firewall sshd)
+[ $# -eq 0 ] && SECTIONS=(base tune docker python fetch speedtest motd shell ssh firewall sshd)
 for s in "${SECTIONS[@]}"; do STEPS_TOTAL=$(( STEPS_TOTAL + $(steps_of "$s") )); done
 
 : > "$LOGFILE" || true
