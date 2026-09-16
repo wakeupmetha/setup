@@ -286,6 +286,8 @@ SSH_EMAIL=wakeupmetha@icloud.com sudo -E ./setup.sh ssh
 
 Ключ генерится **без пароля** — иначе не работают unattended `git pull`. Добавить пароль: `ssh-keygen -p -f ~/.ssh/id_ed25519`.
 
+Публичный ключ (`cat ~/.ssh/id_ed25519.pub`) добавляется на https://github.com/settings/keys — либо как deploy key в настройках конкретного репо (Settings → Deploy keys), если серверу нужен доступ только к нему. Проверка: `ssh -T git@github.com`.
+
 Скрипт печатает фингерпринты хост-ключей github.com — сверь их с [официальным списком](https://docs.github.com/en/authentication/keeping-your-account-secure/githubs-ssh-key-fingerprints), `ssh-keyscan` сам по себе ничего не проверяет.
 
 Имя/почта для git (опционально):
