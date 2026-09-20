@@ -305,7 +305,10 @@ anifetch_pkg() {
     || { echo "pypi.org unreachable from this box"; return 1; }
   # no `|| pipx upgrade` fallback: install already exits 0 when it's present, so the
   # fallback only ever ran after a real failure and buried it under "not installed".
-  as_user pipx install anifetch-cli
+  # pip has no happy-eyeballs: on a box whose IPv6 route to the CDN black-holes it sits
+  # on every connect for the full timeout, 5 times per file, and the probe above cannot
+  # see that — files.pythonhosted.org is a different host than the index. Cap the lot.
+  as_user env PIP_DEFAULT_TIMEOUT=10 PIP_RETRIES=1 timeout 300 pipx install anifetch-cli
 }
 
 fetch_install() {
@@ -1032,8 +1035,6 @@ firewall() {
     read -r -p "Extra public ports (space separated) [${NODE_PUBLIC_PORTS:-none}]: " ans; extra="${ans:-$NODE_PUBLIC_PORTS}"
   fi
 
-  have docker && step "ufw-docker" ufw_docker_get
-
   ufw default deny incoming  >/dev/null
   ufw default allow outgoing >/dev/null
   ufw default deny routed    >/dev/null
@@ -1074,6 +1075,12 @@ firewall() {
     fi
     ufw --force enable
   fi
+
+  # after the enable, never before: ufw-docker's first line is a `ufw status | grep
+  # active` and it dies on a merely-inactive firewall with the misleading
+  # "mismatched iptables legacy/nf_tables". container_ports below needs it installed.
+  have docker && { step "ufw-docker" ufw_docker_get \
+    || warn "ufw-docker skipped — published container ports stay open past ufw. Retry: ufw-docker install"; }
 
   container_ports
 }
