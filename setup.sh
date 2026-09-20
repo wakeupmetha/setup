@@ -42,6 +42,9 @@ as_user() { sudo -u "$TARGET_USER" -H "$@"; }
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a NEEDRESTART_SUSPEND=1   # no service-restart menu mid-run
 
+# a fresh VPS is usually mid-unattended-upgrade; wait for the dpkg lock instead of dying
+apt-get() { command apt-get -o DPkg::Lock::Timeout=600 "$@"; }
+
 # --- progress bar -------------------------------------------------------
 STEP=0 STEPS_TOTAL=0
 BAR_FULL='########################' BAR_EMPTY='........................'
