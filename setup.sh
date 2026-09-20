@@ -273,7 +273,8 @@ docker_install() {
 python_install() {
   log "python"
   step "python3 + pipx" apt-get install -y -qq python3 python3-pip python3-venv python3-dev pipx
-  step "pipx ensurepath" as_user pipx ensurepath
+  # no `pipx ensurepath`: it can hang on sudo/userpath, and profile.d/99-vps-set.sh
+  # plus the `ani` wrapper already put ~/.local/bin on PATH
 }
 
 # --- neofetch / anifetch ------------------------------------------------
@@ -1262,7 +1263,7 @@ verify() {
 # step count per section, only used to scale the progress bar (over/undershoot is clamped)
 steps_of() {
   case $1 in
-    base) echo 3;; docker) echo 3;; python) echo 2;; fetch) echo 4;;
+    base) echo 3;; docker) echo 3;; python) echo 1;; fetch) echo 4;;
     motd) echo 1;; ssh) echo 1;; remnawave) echo 1;; speedtest) echo 1;;
     firewall) echo 2;; sshd) echo 1;; crowdsec) echo 1;; *) echo 0;;
   esac
