@@ -6,7 +6,7 @@
 #   ./setup.sh docker shell     # only these sections
 #   ./setup.sh verify           # check what's installed
 #
-# Default:  base tune docker python fetch speedtest motd shell ssh firewall sshd
+# Default:  base tune docker python ssh firewall sshd fetch speedtest shell motd
 # Opt-in:   warp (cloudflare warp, changes routing)  remnawave (vpn panel CLIs)
 #
 # Env: SSH_EMAIL=you@mail.com   comment on the github key (asked interactively if unset)
@@ -89,10 +89,12 @@ step() {
 # these ask questions)
 run_remote() {
   local url=$1 tmp; tmp=$(mktemp "/tmp/$(basename "$url").XXXXXX")
-  curl -fsSL "$url" -o "$tmp"
+  curl -fsSL "$url" -o "$tmp" || return 1
   warn "third-party installer at $tmp (from $url) — review with: less $tmp"
-  bash "$tmp"
+  local rc=0
+  bash "$tmp" || rc=$?
   rm -f "$tmp"
+  return "$rc"
 }
 
 # --- base ---------------------------------------------------------------
@@ -670,9 +672,26 @@ speedtest_install() {
 # --- motd (distillium) --------------------------------------------------
 motd_install() {
   log "distillium/motd"
+  motd_drop_backup
+  # a second run of the installer only offers a reinstall, and that rolls system dirs back
+  if [ -f /opt/motd/custom_motd_installed ]; then
+    echo "  already installed — configure with: motd-set   (reinstall: remove it there first)"
+    return 0
+  fi
+  # the installer asks its questions on /dev/tty and dies without one
+  { : </dev/tty; } 2>/dev/null || { warn "motd skipped: no terminal. Later: sudo $0 motd"; return 0; }
   step "toilet" apt-get install -y -qq toilet toilet-fonts
-  run_remote https://raw.githubusercontent.com/distillium/motd/main/install-motd.sh
+  run_remote https://raw.githubusercontent.com/distillium/motd/main/install-motd.sh \
+    || warn "motd not installed. Retry later: sudo $0 motd"
+  motd_drop_backup
   # configure later with: motd-set   |  render manually: motd
+}
+
+# The installer copies whole system dirs, and its reinstall and `motd-set` -> Remove do
+# rm -rf + restore of them: sshd hardening and every command added to /usr/local/bin since
+# would vanish. A dir with no copy is left alone, so drop the two dangerous copies.
+motd_drop_backup() {
+  rm -rf /opt/motd/complete-backup/etc_ssh /opt/motd/complete-backup/usr_local_bin
 }
 
 # --- github ssh key -----------------------------------------------------
@@ -1297,8 +1316,9 @@ run() {
 }
 
 SECTIONS=("$@")
-# firewall/sshd last: they close everything off once the rest is in place
-[ $# -eq 0 ] && SECTIONS=(base tune docker python fetch speedtest motd shell ssh firewall sshd)
+# firewall/sshd before the cosmetics: a dead mirror in fetch/speedtest/motd stops the run,
+# and must not leave the box open. docker goes earlier because ufw-docker needs it.
+[ $# -eq 0 ] && SECTIONS=(base tune docker python ssh firewall sshd fetch speedtest shell motd)
 for s in "${SECTIONS[@]}"; do STEPS_TOTAL=$(( STEPS_TOTAL + $(steps_of "$s") )); done
 
 : > "$LOGFILE" || true

@@ -78,11 +78,11 @@ VERBOSE=1 sudo -E ./setup.sh
 | `python` | да | python3, venv, pip, dev-headers, pipx + `pipx ensurepath` |
 | `fetch` | да | fastfetch + панель входа, chafa, ffmpeg (`--no-install-recommends`, иначе тянет ~100 МБ mesa/gtk/vulkan, бесполезных на headless), `pipx install anifetch-cli`, копирует медиа из `assets/` |
 | `speedtest` | да | [cloudflare-speed-cli](https://github.com/kavehtehrani/cloudflare-speed-cli) — статический musl-бинарь из релизов в `/usr/local/bin`, с проверкой sha256 |
-| `motd` | да | `toilet` + `toilet-fonts`, ставит [distillium/motd](https://github.com/distillium/motd) |
+| `motd` | да | `toilet` + `toilet-fonts`, ставит [distillium/motd](https://github.com/distillium/motd); без терминала пропускается, уже установленный не трогает (настройка — `motd-set`) |
 | `shell` | да | `/etc/profile.d/99-vps-set.sh` — шорткаты для всех юзеров, плюс команда `meth-setup` |
 | `ssh` | да | ed25519-ключ для GitHub с почтой в комментарии, `~/.ssh/config`, пин хост-ключей github.com, печатает pubkey |
 | `firewall` | да | ufw под ноду: deny incoming/routed, 22 (limit) + 80/443/2525, node API только с IP панели, ufw-docker, суточный таймер резолва панели |
-| `sshd` | да, последней | вход только по ключам (`PasswordAuthentication no`), `PermitRootLogin prohibit-password`, fail2ban jail на порты живого sshd |
+| `sshd` | да | вход только по ключам (`PasswordAuthentication no`), `PermitRootLogin prohibit-password`, fail2ban jail на порты живого sshd |
 | `node` | **нет** | проверка VLESS-пути после деплоя ноды: контейнеры, слушающие порты vs ufw, утечка декоя |
 | `crowdsec` | **нет** | crowdsec + iptables-bouncer, блоклисты сканеров |
 | `warp` | **нет** | [distillium/warp-native](https://github.com/distillium/warp-native) — Cloudflare WARP через WireGuard |
@@ -300,7 +300,7 @@ GIT_NAME="Имя" GIT_EMAIL="mail@example.com" sudo -E ./setup.sh ssh
 
 ### Firewall (`firewall`)
 
-Профиль под лёгкую ноду: remnanode + caddy selfsteal, всё в докере. Идёт предпоследней секцией — сначала всё ставится, потом закрывается. Спрашивает три вещи (Enter = дефолт):
+Профиль под лёгкую ноду: remnanode + caddy selfsteal, всё в докере. В дефолтном прогоне идёт вместе с `sshd` сразу после базовых пакетов и докера, до косметики (`fetch`, `speedtest`, `shell`, `motd`): если там что-то не скачается, сервер уже закрыт. Спрашивает три вещи (Enter = дефолт):
 
 ```
 Panel host [main-land.meth.ee]:
