@@ -54,7 +54,7 @@ VERBOSE=1 sudo -E ./setup.sh
 | `SSH_EMAIL` | комментарий (почта) на GitHub-ключе; если не задана — спросит |
 | `GIT_NAME`, `GIT_EMAIL` | `git config --global user.name/user.email` |
 | `ANI_FILE` | какую гифку крутить в `ani` |
-| `PANEL_HOST` | хост панели: полный доступ + единственный источник для node API (`main-land.meth.ee`) |
+| `PANEL_HOST` | хост панели: полный доступ + единственный источник для node API. Дефолта нет: на новой ноде задай сам, повторный прогон берёт сохранённый в `/etc/vps-set/panel.conf`, пусто — правило панели не создаётся |
 | `NODE_API_PORT` | порт node API, открывается только панели (`3000`) |
 | `NODE_PUBLIC_PORTS` | доп. VLESS-инбаунды сверх 80/443/2525, например `"8443 2053"` |
 | `NODE_UDP_PORTS` | udp-инбаунды (XHTTP/h3/hysteria), по умолчанию пусто |
@@ -78,11 +78,11 @@ VERBOSE=1 sudo -E ./setup.sh
 | `python` | да | python3, venv, pip, dev-headers, pipx + `pipx ensurepath` |
 | `fetch` | да | fastfetch + панель входа, chafa, ffmpeg (`--no-install-recommends`, иначе тянет ~100 МБ mesa/gtk/vulkan, бесполезных на headless), `pipx install anifetch-cli`, копирует медиа из `assets/` |
 | `speedtest` | да | [cloudflare-speed-cli](https://github.com/kavehtehrani/cloudflare-speed-cli) — статический musl-бинарь из релизов в `/usr/local/bin`, с проверкой sha256 |
-| `motd` | да | `toilet` + `toilet-fonts`, ставит [distillium/motd](https://github.com/distillium/motd) |
+| `motd` | да | `toilet` + `toilet-fonts`, ставит [distillium/motd](https://github.com/distillium/motd); без терминала пропускается, уже установленный не трогает (настройка — `motd-set`) |
 | `shell` | да | `/etc/profile.d/99-vps-set.sh` — шорткаты для всех юзеров, плюс команда `meth-setup` |
 | `ssh` | да | ed25519-ключ для GitHub с почтой в комментарии, `~/.ssh/config`, пин хост-ключей github.com, печатает pubkey |
 | `firewall` | да | ufw под ноду: deny incoming/routed, 22 (limit) + 80/443/2525, node API только с IP панели, ufw-docker, суточный таймер резолва панели |
-| `sshd` | да, последней | вход только по ключам (`PasswordAuthentication no`), `PermitRootLogin prohibit-password`, fail2ban jail на порты живого sshd |
+| `sshd` | да | вход только по ключам (`PasswordAuthentication no`), `PermitRootLogin prohibit-password`, fail2ban jail на порты живого sshd |
 | `node` | **нет** | проверка VLESS-пути после деплоя ноды: контейнеры, слушающие порты vs ufw, утечка декоя |
 | `crowdsec` | **нет** | crowdsec + iptables-bouncer, блоклисты сканеров |
 | `warp` | **нет** | [distillium/warp-native](https://github.com/distillium/warp-native) — Cloudflare WARP через WireGuard |
@@ -300,10 +300,10 @@ GIT_NAME="Имя" GIT_EMAIL="mail@example.com" sudo -E ./setup.sh ssh
 
 ### Firewall (`firewall`)
 
-Профиль под лёгкую ноду: remnanode + caddy selfsteal, всё в докере. Идёт предпоследней секцией — сначала всё ставится, потом закрывается. Спрашивает три вещи (Enter = дефолт):
+Профиль под лёгкую ноду: remnanode + caddy selfsteal, всё в докере. В дефолтном прогоне идёт вместе с `sshd` сразу после базовых пакетов и докера, до косметики (`fetch`, `speedtest`, `shell`, `motd`): если там что-то не скачается, сервер уже закрыт. Спрашивает три вещи (Enter = дефолт):
 
 ```
-Panel host [main-land.meth.ee]:
+Panel host, gets full access [none]:
 Node API port, panel-only [3000]:
 Extra public ports (space separated) [none]:
 ```
@@ -339,7 +339,7 @@ NODE_PUBLIC_PORTS="8443 2053" NODE_UDP_PORTS="443" sudo -E ./setup.sh firewall
 
 **Только с IP панели**
 
-Node API (`NODE_API_PORT`, у remnanode это `APP_PORT`, по умолчанию 3000) открывается только для `main-land.meth.ee`. IP не хардкодятся: резолвятся при каждом прогоне и **пересинкиваются раз в сутки** через systemd-таймер `vps-set-panel-ip.timer` — панель переедет на другой IP, ноды подхватят сами.
+Node API (`NODE_API_PORT`, у remnanode это `APP_PORT`, по умолчанию 3000) открывается только для `PANEL_HOST` (например `panel.example.com`); этот хост получает доступ и ко всем остальным портам. IP не хардкодятся: резолвятся при каждом прогоне и **пересинкиваются раз в сутки** через systemd-таймер `vps-set-panel-ip.timer` — панель переедет на другой IP, ноды подхватят сами.
 
 ```bash
 vps-set-panel-ip                    # синкнуть руками
@@ -413,7 +413,7 @@ fail2ban: jail `sshd` с портами из `sshd -T`, `backend = systemd` (в 
 sudo ./setup.sh crowdsec
 ```
 
-Ставит crowdsec + `crowdsec-firewall-bouncer-iptables` через официальный инсталлятор репозитория. Даёт блоклисты известных сканеров и ботнетов до того, как они доберутся до ноды. С fail2ban не конфликтует, но дублирует его по SSH — если хочешь только crowdsec: `systemctl disable --now fail2ban`.
+Ставит crowdsec + `crowdsec-firewall-bouncer-iptables` из официального apt-репозитория. Даёт блоклисты известных сканеров и ботнетов до того, как они доберутся до ноды. С fail2ban не конфликтует, но дублирует его по SSH — если хочешь только crowdsec: `systemctl disable --now fail2ban`.
 
 ### WARP (`warp`)
 
@@ -443,4 +443,4 @@ remnanode install
 
 - Не меняет порт sshd и не настраивает swap. Секция `sshd` только выключает пароли; переезд на другой порт — руками, после чего прогони `firewall` заново, чтобы правило поехало следом.
 - Не разворачивает саму ноду. `remnawave` кладёт только CLI, деплой — `remnanode install` вручную, после него `sudo ./setup.sh node` для проверки.
-- Сторонние инсталляторы (motd, warp) скачиваются во временный файл, путь печатается перед запуском — можно прервать и посмотреть.
+- Не запускает непроверенное: motd, warp, ufw-docker и CLI remnawave прибиты к коммиту и sha256 в `setup.sh`, при несовпадении шаг падает. Обновить — посмотреть diff апстрима и поменять коммит и хеш. Инсталляторы (motd, warp) скачиваются во временный файл, путь печатается перед запуском.

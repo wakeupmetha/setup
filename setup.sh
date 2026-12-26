@@ -6,13 +6,14 @@
 #   ./setup.sh docker shell     # only these sections
 #   ./setup.sh verify           # check what's installed
 #
-# Default:  base tune docker python fetch speedtest motd shell ssh firewall sshd
+# Default:  base tune docker firewall sshd python ssh fetch speedtest shell motd
 # Opt-in:   warp (cloudflare warp, changes routing)  remnawave (vpn panel CLIs)
 #
 # Env: SSH_EMAIL=you@mail.com   comment on the github key (asked interactively if unset)
 #      GIT_NAME= GIT_EMAIL=     git config --global
 #      ANI_FILE=x.mp4           animation for `ani` (menu if unset and assets/ has several)
-#      PANEL_HOST=host          panel host (full access + node API)  default main-land.meth.ee
+#      PANEL_HOST=host          panel host (full access + node API); no default, a re-run keeps
+#                               the saved one, empty = no panel rule
 #      NODE_API_PORT=3000       remnanode APP_PORT, opened to the panel only
 #      NODE_PUBLIC_PORTS="8443" extra VLESS inbound ports on top of 80/443/2525
 #      NODE_UDP_PORTS="443"     udp inbounds (XHTTP/h3/hysteria only)
@@ -85,14 +86,23 @@ step() {
   fi
 }
 
+# Third-party code runs as root, so it is pinned: a commit in the url plus the sha256 of
+# the reviewed file. To update: read the upstream diff, then change both.
+fetch_pinned() { # url sha256 file
+  curl -fsSL "$1" -o "$3" && printf '%s  %s\n' "$2" "$3" | sha256sum -c --quiet - \
+    || { rm -f "$3"; echo "download or sha256 check failed: $1" >&2; return 1; }
+}
+
 # download a third-party installer to /tmp, print the path, then run it (keeps the TTY —
 # these ask questions)
-run_remote() {
+run_remote() { # url sha256
   local url=$1 tmp; tmp=$(mktemp "/tmp/$(basename "$url").XXXXXX")
-  curl -fsSL "$url" -o "$tmp"
+  fetch_pinned "$url" "$2" "$tmp" || return 1
   warn "third-party installer at $tmp (from $url) — review with: less $tmp"
-  bash "$tmp"
+  local rc=0
+  bash "$tmp" || rc=$?
   rm -f "$tmp"
+  return "$rc"
 }
 
 # --- base ---------------------------------------------------------------
@@ -670,9 +680,30 @@ speedtest_install() {
 # --- motd (distillium) --------------------------------------------------
 motd_install() {
   log "distillium/motd"
+  motd_drop_backup
+  # a second run of the installer only offers a reinstall, and that rolls system dirs back.
+  # The marker appears before the install, so a failed one has it too: check motd-set as well
+  if [ -f /opt/motd/custom_motd_installed ] && [ -x /usr/local/bin/motd-set ]; then
+    echo "  already installed — configure with: motd-set   (reinstall: remove it there first)"
+    return 0
+  fi
+  # the installer asks its questions on /dev/tty and dies without one
+  { : </dev/tty; } 2>/dev/null || { warn "motd skipped: no terminal. Later: sudo $0 motd"; return 0; }
   step "toilet" apt-get install -y -qq toilet toilet-fonts
-  run_remote https://raw.githubusercontent.com/distillium/motd/main/install-motd.sh
+  run_remote https://raw.githubusercontent.com/distillium/motd/0f335b4c57306f1452be125ded94f23cc3ad8a36/install-motd.sh \
+    566f9cc4067570a6ad096a10ee8de18aafd4aeac2f435c9bb18953c83ee7ce40 \
+    || warn "motd not installed. Retry later: sudo $0 motd"
+  motd_drop_backup
+  # it appends to sshd_config, which is an error after a Match block and stops sshd at the next boot
+  sshd -t || warn "sshd config is broken — fix /etc/ssh/sshd_config before you log out or reboot"
   # configure later with: motd-set   |  render manually: motd
+}
+
+# The installer copies whole system dirs, and its reinstall and `motd-set` -> Remove do
+# rm -rf + restore of them: sshd hardening and every command added to /usr/local/bin since
+# would vanish. A dir with no copy is left alone, so drop the two dangerous copies.
+motd_drop_backup() {
+  rm -rf /opt/motd/complete-backup/etc_ssh /opt/motd/complete-backup/usr_local_bin
 }
 
 # --- github ssh key -----------------------------------------------------
@@ -734,17 +765,25 @@ EOF
 # --- cloudflare warp (native/wireguard) ---------------------------------
 warp_install() {
   log "distillium/warp-native"
-  run_remote https://raw.githubusercontent.com/distillium/warp-native/main/install.sh
+  run_remote https://raw.githubusercontent.com/distillium/warp-native/0e72d8e594c6c22aecf2e0842c2730eb470e1a71/install.sh \
+    afd6db07d6739d0ff5b077f2787ebc6acf1ce83dcb5ffb9023e1a01b778c56c6
   # service: wg-quick@warp   | uninstall: .../uninstall.sh
 }
 
 # --- remnawave CLI wrappers ---------------------------------------------
 remnawave_get() {
-  local base=https://github.com/DigneZzZ/remnawave-scripts/raw/main s
-  for s in remnawave remnanode selfsteal wtm; do
-    curl -fsSL "$base/$s.sh" -o "/usr/local/bin/$s"
-    chmod 755 "/usr/local/bin/$s"
-  done
+  local base=https://raw.githubusercontent.com/DigneZzZ/remnawave-scripts/87f8556da419d784358ded589f603b98d072a225
+  local s sha tmp; tmp=$(mktemp)
+  while read -r s sha; do
+    fetch_pinned "$base/$s.sh" "$sha" "$tmp" || return 1
+    install -m 755 "$tmp" "/usr/local/bin/$s"
+  done <<'EOF'
+remnawave a6a727d6a13865a0d3525abb4cdc2bf3343d1927899efa4d2c34a53307227c08
+remnanode 2be3cf274bb882d9297be40f4ae870466a20428ea15b812256902ff21dfbda01
+selfsteal d89c014430986aba124a436d5a999cbe38fbdc9709dfca59edb62804a529a9d0
+wtm 7440fd1393521e67503c6a10f1926a68eaef866f03bfc9317a86f2be87ef028d
+EOF
+  rm -f "$tmp"
 }
 
 remnawave_install() {
@@ -956,7 +995,10 @@ ani_warm() {
 
 # --- firewall -----------------------------------------------------------
 # Node profile: remnanode + caddy selfsteal, everything in docker.
-PANEL_HOST="${PANEL_HOST:-main-land.meth.ee}"   # panel: full access + the only source allowed on the node API
+# env first, then what this box was set up with, so a re-run never swaps the panel
+panel_conf() { sed -n "s/^$1=//p" /etc/vps-set/panel.conf 2>/dev/null || true; }
+PANEL_HOST="${PANEL_HOST:-$(panel_conf PANEL_HOST)}"          # panel: full access + the only source allowed on the node API
+NODE_API_PORT="${NODE_API_PORT:-$(panel_conf NODE_API_PORT)}"
 NODE_API_PORT="${NODE_API_PORT:-3000}"          # remnanode APP_PORT — must match the node's .env
 NODE_PUBLIC_PORTS="${NODE_PUBLIC_PORTS:-}"      # extra VLESS inbound ports, e.g. "8443 2053"
 NODE_UDP_PORTS="${NODE_UDP_PORTS:-}"            # only if an inbound uses XHTTP/h3/hysteria
@@ -974,9 +1016,13 @@ sshd_ports() {
 # without this docker writes ACCEPT straight into FORWARD and every published
 # container port is reachable regardless of ufw
 ufw_docker_get() {
-  curl -fsSL -o /usr/local/bin/ufw-docker https://github.com/chaifeng/ufw-docker/raw/master/ufw-docker
-  chmod 755 /usr/local/bin/ufw-docker
-  ufw-docker install
+  local tmp; tmp=$(mktemp)
+  # chained: called as `step ... || warn`, where bash ignores set -e
+  fetch_pinned https://raw.githubusercontent.com/chaifeng/ufw-docker/020a8699f95592561f254d8d4ad1bb40d401dfc7/ufw-docker \
+    643e56b080567c567b4aa28650196849b2a2da5dd0473fd3e5216b0886035ab0 "$tmp" \
+    && install -m 755 "$tmp" /usr/local/bin/ufw-docker \
+    && rm -f "$tmp" \
+    && ufw-docker install || return 1
   systemctl restart ufw || true
 }
 
@@ -992,11 +1038,13 @@ new=$(getent ahosts "$PANEL_HOST" | awk '{print $1}' | sort -u)
 # DNS down: keep the rules that are there. Never open up, never lock out.
 [ -n "$new" ] || { echo "cannot resolve $PANEL_HOST — keeping current rules"; exit 0; }
 old=$(cat "$STATE" 2>/dev/null || true)
-[ "$new" = "$old" ] && exit 0
 for ip in $old; do
+  grep -qxF -- "$ip" <<<"$new" && continue
   ufw --force delete allow from "$ip" to any port "$NODE_API_PORT" proto tcp >/dev/null 2>&1 || true
   ufw --force delete allow from "$ip" >/dev/null 2>&1 || true
 done
+# always, even when the IPs did not change: the rules may be gone (ufw reset, removed by
+# hand), and ufw skips the ones that exist
 for ip in $new; do
   ufw allow from "$ip" to any port "$NODE_API_PORT" proto tcp comment "panel $PANEL_HOST" >/dev/null
   ufw allow from "$ip" comment "panel $PANEL_HOST" >/dev/null
@@ -1034,7 +1082,7 @@ firewall() {
 
   local host="$PANEL_HOST" api="$NODE_API_PORT" extra="$NODE_PUBLIC_PORTS" ans p
   if [ -t 0 ]; then
-    read -r -p "Panel host [$PANEL_HOST]: " ans; host="${ans:-$PANEL_HOST}"
+    read -r -p "Panel host, gets full access [${PANEL_HOST:-none}]: " ans; host="${ans:-$PANEL_HOST}"
     read -r -p "Node API port, panel-only [$NODE_API_PORT]: " ans; api="${ans:-$NODE_API_PORT}"
     read -r -p "Extra public ports (space separated) [${NODE_PUBLIC_PORTS:-none}]: " ans; extra="${ans:-$NODE_PUBLIC_PORTS}"
   fi
@@ -1062,10 +1110,14 @@ firewall() {
     warn "$SELFSTEAL_PORT/tcp (caddy selfsteal) is open to the world — remove it: ufw delete allow $SELFSTEAL_PORT/tcp"
   fi
 
-  install -d /etc/vps-set
-  printf 'PANEL_HOST=%s\nNODE_API_PORT=%s\n' "$host" "$api" > /etc/vps-set/panel.conf
-  panel_sync_install
-  /usr/local/bin/vps-set-panel-ip || warn "panel rule not applied — check: vps-set-panel-ip"
+  if [ -n "$host" ]; then
+    install -d /etc/vps-set
+    printf 'PANEL_HOST=%s\nNODE_API_PORT=%s\n' "$host" "$api" > /etc/vps-set/panel.conf
+    panel_sync_install
+    /usr/local/bin/vps-set-panel-ip || warn "panel rule not applied — check: vps-set-panel-ip"
+  else
+    warn "no PANEL_HOST — the panel cannot reach this node. Add it: PANEL_HOST=panel.example.com sudo -E $0 firewall"
+  fi
 
   if ufw status | grep -q '^Status: active'; then
     ufw reload >/dev/null; echo "  ufw already active, rules reloaded"
@@ -1084,7 +1136,7 @@ firewall() {
   # active` and it dies on a merely-inactive firewall with the misleading
   # "mismatched iptables legacy/nf_tables". container_ports below needs it installed.
   have docker && { step "ufw-docker" ufw_docker_get \
-    || warn "ufw-docker skipped — published container ports stay open past ufw. Retry: ufw-docker install"; }
+    || warn "ufw-docker skipped — published container ports stay open past ufw. Retry: sudo $0 firewall"; }
 
   container_ports
 }
@@ -1219,9 +1271,20 @@ EOF
 }
 
 # --- crowdsec (opt-in) --------------------------------------------------
+crowdsec_repo() {
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://packagecloud.io/crowdsec/crowdsec/gpgkey \
+    | gpg --dearmor -o /etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg --yes
+  chmod a+r /etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg
+  # same file names as their installer, so a box that already ran it gets no duplicate source
+  echo "deb [signed-by=/etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg] \
+https://packagecloud.io/crowdsec/crowdsec/any/ any main" > /etc/apt/sources.list.d/crowdsec_crowdsec.list
+  apt-get update -qq
+}
+
 crowdsec_install() {
   log "crowdsec"
-  run_remote https://install.crowdsec.net
+  step "crowdsec apt repo" crowdsec_repo
   step "crowdsec + firewall bouncer" apt-get install -y -qq crowdsec crowdsec-firewall-bouncer-iptables
   warn "crowdsec and fail2ban both ban ssh brute force — running both is redundant but harmless. Drop fail2ban with: systemctl disable --now fail2ban"
 }
@@ -1249,11 +1312,13 @@ verify() {
   [ -f "$TARGET_HOME/.ssh/id_ed25519.pub" ] || { printf '  \033[31mMISS\033[0m github ssh key\n'; rc=1; }
   # opt-in sections: reported, never counted as failures
   ufw status 2>/dev/null | grep -q '^Status: active' && echo "  ok   ufw         active" || echo "  --   ufw         inactive"
-  [ -x /usr/local/bin/ufw-docker ] && echo "  ok   ufw-docker  installed" || echo "  --   ufw-docker  missing (docker bypasses ufw)"
+  [ -x /usr/local/bin/ufw-docker ] && grep -qs '^# BEGIN UFW AND DOCKER' /etc/ufw/after.rules \
+    && echo "  ok   ufw-docker  installed" || echo "  --   ufw-docker  not active (docker bypasses ufw)"
   systemctl is-active --quiet fail2ban && echo "  ok   fail2ban    active" || echo "  --   fail2ban    inactive"
   [ "$(sshd -T 2>/dev/null | awk '/^passwordauthentication /{print $2}')" = no ] \
     && echo "  ok   sshd        password auth off" || echo "  --   sshd        password auth still on"
-  [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = bbr ] \n    && echo "  ok   bbr         congestion control active" || echo "  --   bbr         not active"
+  [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = bbr ] \
+    && echo "  ok   bbr         congestion control active" || echo "  --   bbr         not active"
   systemctl is-active --quiet wg-quick@warp && echo "  ok   warp        active" || echo "  --   warp        not installed/inactive"
   [ -x /usr/local/bin/remnanode ] && echo "  ok   remnawave   CLIs present" || echo "  --   remnawave   not installed"
   return $rc
@@ -1265,7 +1330,7 @@ steps_of() {
   case $1 in
     base) echo 3;; docker) echo 3;; python) echo 1;; fetch) echo 4;;
     motd) echo 1;; ssh) echo 1;; remnawave) echo 1;; speedtest) echo 1;;
-    firewall) echo 2;; sshd) echo 1;; crowdsec) echo 1;; *) echo 0;;
+    firewall) echo 2;; sshd) echo 1;; crowdsec) echo 2;; *) echo 0;;
   esac
 }
 
@@ -1292,8 +1357,10 @@ run() {
 }
 
 SECTIONS=("$@")
-# firewall/sshd last: they close everything off once the rest is in place
-[ $# -eq 0 ] && SECTIONS=(base tune docker python fetch speedtest motd shell ssh firewall sshd)
+# firewall/sshd before everything they do not need: a dead mirror in fetch/speedtest/motd or
+# a blocked github.com:22 in ssh (ssh-keyscan) stops the run, and must not leave the box open.
+# docker goes earlier because ufw-docker needs it.
+[ $# -eq 0 ] && SECTIONS=(base tune docker firewall sshd python ssh fetch speedtest shell motd)
 for s in "${SECTIONS[@]}"; do STEPS_TOTAL=$(( STEPS_TOTAL + $(steps_of "$s") )); done
 
 : > "$LOGFILE" || true
