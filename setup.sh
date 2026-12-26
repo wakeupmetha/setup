@@ -993,11 +993,13 @@ new=$(getent ahosts "$PANEL_HOST" | awk '{print $1}' | sort -u)
 # DNS down: keep the rules that are there. Never open up, never lock out.
 [ -n "$new" ] || { echo "cannot resolve $PANEL_HOST — keeping current rules"; exit 0; }
 old=$(cat "$STATE" 2>/dev/null || true)
-[ "$new" = "$old" ] && exit 0
 for ip in $old; do
+  grep -qxF -- "$ip" <<<"$new" && continue
   ufw --force delete allow from "$ip" to any port "$NODE_API_PORT" proto tcp >/dev/null 2>&1 || true
   ufw --force delete allow from "$ip" >/dev/null 2>&1 || true
 done
+# always, even when the IPs did not change: the rules may be gone (ufw reset, removed by
+# hand), and ufw skips the ones that exist
 for ip in $new; do
   ufw allow from "$ip" to any port "$NODE_API_PORT" proto tcp comment "panel $PANEL_HOST" >/dev/null
   ufw allow from "$ip" comment "panel $PANEL_HOST" >/dev/null
