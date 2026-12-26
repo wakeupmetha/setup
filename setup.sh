@@ -6,7 +6,7 @@
 #   ./setup.sh docker shell     # only these sections
 #   ./setup.sh verify           # check what's installed
 #
-# Default:  base tune docker python ssh firewall sshd fetch speedtest shell motd
+# Default:  base tune docker firewall sshd python ssh fetch speedtest shell motd
 # Opt-in:   warp (cloudflare warp, changes routing)  remnawave (vpn panel CLIs)
 #
 # Env: SSH_EMAIL=you@mail.com   comment on the github key (asked interactively if unset)
@@ -681,8 +681,9 @@ speedtest_install() {
 motd_install() {
   log "distillium/motd"
   motd_drop_backup
-  # a second run of the installer only offers a reinstall, and that rolls system dirs back
-  if [ -f /opt/motd/custom_motd_installed ]; then
+  # a second run of the installer only offers a reinstall, and that rolls system dirs back.
+  # The marker appears before the install, so a failed one has it too: check motd-set as well
+  if [ -f /opt/motd/custom_motd_installed ] && [ -x /usr/local/bin/motd-set ]; then
     echo "  already installed — configure with: motd-set   (reinstall: remove it there first)"
     return 0
   fi
@@ -693,6 +694,8 @@ motd_install() {
     566f9cc4067570a6ad096a10ee8de18aafd4aeac2f435c9bb18953c83ee7ce40 \
     || warn "motd not installed. Retry later: sudo $0 motd"
   motd_drop_backup
+  # it appends to sshd_config, which is an error after a Match block and stops sshd at the next boot
+  sshd -t || warn "sshd config is broken — fix /etc/ssh/sshd_config before you log out or reboot"
   # configure later with: motd-set   |  render manually: motd
 }
 
@@ -1133,7 +1136,7 @@ firewall() {
   # active` and it dies on a merely-inactive firewall with the misleading
   # "mismatched iptables legacy/nf_tables". container_ports below needs it installed.
   have docker && { step "ufw-docker" ufw_docker_get \
-    || warn "ufw-docker skipped — published container ports stay open past ufw. Retry: ufw-docker install"; }
+    || warn "ufw-docker skipped — published container ports stay open past ufw. Retry: sudo $0 firewall"; }
 
   container_ports
 }
@@ -1354,9 +1357,10 @@ run() {
 }
 
 SECTIONS=("$@")
-# firewall/sshd before the cosmetics: a dead mirror in fetch/speedtest/motd stops the run,
-# and must not leave the box open. docker goes earlier because ufw-docker needs it.
-[ $# -eq 0 ] && SECTIONS=(base tune docker python ssh firewall sshd fetch speedtest shell motd)
+# firewall/sshd before everything they do not need: a dead mirror in fetch/speedtest/motd or
+# a blocked github.com:22 in ssh (ssh-keyscan) stops the run, and must not leave the box open.
+# docker goes earlier because ufw-docker needs it.
+[ $# -eq 0 ] && SECTIONS=(base tune docker firewall sshd python ssh fetch speedtest shell motd)
 for s in "${SECTIONS[@]}"; do STEPS_TOTAL=$(( STEPS_TOTAL + $(steps_of "$s") )); done
 
 : > "$LOGFILE" || true
