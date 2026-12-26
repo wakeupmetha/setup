@@ -12,7 +12,8 @@
 # Env: SSH_EMAIL=you@mail.com   comment on the github key (asked interactively if unset)
 #      GIT_NAME= GIT_EMAIL=     git config --global
 #      ANI_FILE=x.mp4           animation for `ani` (menu if unset and assets/ has several)
-#      PANEL_HOST=host          panel host (full access + node API)  default main-land.meth.ee
+#      PANEL_HOST=host          panel host (full access + node API); no default, a re-run keeps
+#                               the saved one, empty = no panel rule
 #      NODE_API_PORT=3000       remnanode APP_PORT, opened to the panel only
 #      NODE_PUBLIC_PORTS="8443" extra VLESS inbound ports on top of 80/443/2525
 #      NODE_UDP_PORTS="443"     udp inbounds (XHTTP/h3/hysteria only)
@@ -991,7 +992,10 @@ ani_warm() {
 
 # --- firewall -----------------------------------------------------------
 # Node profile: remnanode + caddy selfsteal, everything in docker.
-PANEL_HOST="${PANEL_HOST:-main-land.meth.ee}"   # panel: full access + the only source allowed on the node API
+# env first, then what this box was set up with, so a re-run never swaps the panel
+panel_conf() { sed -n "s/^$1=//p" /etc/vps-set/panel.conf 2>/dev/null || true; }
+PANEL_HOST="${PANEL_HOST:-$(panel_conf PANEL_HOST)}"          # panel: full access + the only source allowed on the node API
+NODE_API_PORT="${NODE_API_PORT:-$(panel_conf NODE_API_PORT)}"
 NODE_API_PORT="${NODE_API_PORT:-3000}"          # remnanode APP_PORT — must match the node's .env
 NODE_PUBLIC_PORTS="${NODE_PUBLIC_PORTS:-}"      # extra VLESS inbound ports, e.g. "8443 2053"
 NODE_UDP_PORTS="${NODE_UDP_PORTS:-}"            # only if an inbound uses XHTTP/h3/hysteria
@@ -1075,7 +1079,7 @@ firewall() {
 
   local host="$PANEL_HOST" api="$NODE_API_PORT" extra="$NODE_PUBLIC_PORTS" ans p
   if [ -t 0 ]; then
-    read -r -p "Panel host [$PANEL_HOST]: " ans; host="${ans:-$PANEL_HOST}"
+    read -r -p "Panel host, gets full access [${PANEL_HOST:-none}]: " ans; host="${ans:-$PANEL_HOST}"
     read -r -p "Node API port, panel-only [$NODE_API_PORT]: " ans; api="${ans:-$NODE_API_PORT}"
     read -r -p "Extra public ports (space separated) [${NODE_PUBLIC_PORTS:-none}]: " ans; extra="${ans:-$NODE_PUBLIC_PORTS}"
   fi
@@ -1103,10 +1107,14 @@ firewall() {
     warn "$SELFSTEAL_PORT/tcp (caddy selfsteal) is open to the world — remove it: ufw delete allow $SELFSTEAL_PORT/tcp"
   fi
 
-  install -d /etc/vps-set
-  printf 'PANEL_HOST=%s\nNODE_API_PORT=%s\n' "$host" "$api" > /etc/vps-set/panel.conf
-  panel_sync_install
-  /usr/local/bin/vps-set-panel-ip || warn "panel rule not applied — check: vps-set-panel-ip"
+  if [ -n "$host" ]; then
+    install -d /etc/vps-set
+    printf 'PANEL_HOST=%s\nNODE_API_PORT=%s\n' "$host" "$api" > /etc/vps-set/panel.conf
+    panel_sync_install
+    /usr/local/bin/vps-set-panel-ip || warn "panel rule not applied — check: vps-set-panel-ip"
+  else
+    warn "no PANEL_HOST — the panel cannot reach this node. Add it: PANEL_HOST=panel.example.com sudo -E $0 firewall"
+  fi
 
   if ufw status | grep -q '^Status: active'; then
     ufw reload >/dev/null; echo "  ufw already active, rules reloaded"

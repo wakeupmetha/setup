@@ -54,7 +54,7 @@ VERBOSE=1 sudo -E ./setup.sh
 | `SSH_EMAIL` | комментарий (почта) на GitHub-ключе; если не задана — спросит |
 | `GIT_NAME`, `GIT_EMAIL` | `git config --global user.name/user.email` |
 | `ANI_FILE` | какую гифку крутить в `ani` |
-| `PANEL_HOST` | хост панели: полный доступ + единственный источник для node API (`main-land.meth.ee`) |
+| `PANEL_HOST` | хост панели: полный доступ + единственный источник для node API. Дефолта нет: на новой ноде задай сам, повторный прогон берёт сохранённый в `/etc/vps-set/panel.conf`, пусто — правило панели не создаётся |
 | `NODE_API_PORT` | порт node API, открывается только панели (`3000`) |
 | `NODE_PUBLIC_PORTS` | доп. VLESS-инбаунды сверх 80/443/2525, например `"8443 2053"` |
 | `NODE_UDP_PORTS` | udp-инбаунды (XHTTP/h3/hysteria), по умолчанию пусто |
@@ -303,7 +303,7 @@ GIT_NAME="Имя" GIT_EMAIL="mail@example.com" sudo -E ./setup.sh ssh
 Профиль под лёгкую ноду: remnanode + caddy selfsteal, всё в докере. В дефолтном прогоне идёт вместе с `sshd` сразу после базовых пакетов и докера, до косметики (`fetch`, `speedtest`, `shell`, `motd`): если там что-то не скачается, сервер уже закрыт. Спрашивает три вещи (Enter = дефолт):
 
 ```
-Panel host [main-land.meth.ee]:
+Panel host, gets full access [none]:
 Node API port, panel-only [3000]:
 Extra public ports (space separated) [none]:
 ```
@@ -339,7 +339,7 @@ NODE_PUBLIC_PORTS="8443 2053" NODE_UDP_PORTS="443" sudo -E ./setup.sh firewall
 
 **Только с IP панели**
 
-Node API (`NODE_API_PORT`, у remnanode это `APP_PORT`, по умолчанию 3000) открывается только для `main-land.meth.ee`. IP не хардкодятся: резолвятся при каждом прогоне и **пересинкиваются раз в сутки** через systemd-таймер `vps-set-panel-ip.timer` — панель переедет на другой IP, ноды подхватят сами.
+Node API (`NODE_API_PORT`, у remnanode это `APP_PORT`, по умолчанию 3000) открывается только для `PANEL_HOST` (например `panel.example.com`); этот хост получает доступ и ко всем остальным портам. IP не хардкодятся: резолвятся при каждом прогоне и **пересинкиваются раз в сутки** через systemd-таймер `vps-set-panel-ip.timer` — панель переедет на другой IP, ноды подхватят сами.
 
 ```bash
 vps-set-panel-ip                    # синкнуть руками
