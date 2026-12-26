@@ -85,11 +85,18 @@ step() {
   fi
 }
 
+# Third-party code runs as root, so it is pinned: a commit in the url plus the sha256 of
+# the reviewed file. To update: read the upstream diff, then change both.
+fetch_pinned() { # url sha256 file
+  curl -fsSL "$1" -o "$3" && printf '%s  %s\n' "$2" "$3" | sha256sum -c --quiet - \
+    || { rm -f "$3"; echo "download or sha256 check failed: $1" >&2; return 1; }
+}
+
 # download a third-party installer to /tmp, print the path, then run it (keeps the TTY —
 # these ask questions)
-run_remote() {
+run_remote() { # url sha256
   local url=$1 tmp; tmp=$(mktemp "/tmp/$(basename "$url").XXXXXX")
-  curl -fsSL "$url" -o "$tmp" || return 1
+  fetch_pinned "$url" "$2" "$tmp" || return 1
   warn "third-party installer at $tmp (from $url) — review with: less $tmp"
   local rc=0
   bash "$tmp" || rc=$?
@@ -681,7 +688,8 @@ motd_install() {
   # the installer asks its questions on /dev/tty and dies without one
   { : </dev/tty; } 2>/dev/null || { warn "motd skipped: no terminal. Later: sudo $0 motd"; return 0; }
   step "toilet" apt-get install -y -qq toilet toilet-fonts
-  run_remote https://raw.githubusercontent.com/distillium/motd/main/install-motd.sh \
+  run_remote https://raw.githubusercontent.com/distillium/motd/0f335b4c57306f1452be125ded94f23cc3ad8a36/install-motd.sh \
+    566f9cc4067570a6ad096a10ee8de18aafd4aeac2f435c9bb18953c83ee7ce40 \
     || warn "motd not installed. Retry later: sudo $0 motd"
   motd_drop_backup
   # configure later with: motd-set   |  render manually: motd
@@ -753,17 +761,25 @@ EOF
 # --- cloudflare warp (native/wireguard) ---------------------------------
 warp_install() {
   log "distillium/warp-native"
-  run_remote https://raw.githubusercontent.com/distillium/warp-native/main/install.sh
+  run_remote https://raw.githubusercontent.com/distillium/warp-native/0e72d8e594c6c22aecf2e0842c2730eb470e1a71/install.sh \
+    afd6db07d6739d0ff5b077f2787ebc6acf1ce83dcb5ffb9023e1a01b778c56c6
   # service: wg-quick@warp   | uninstall: .../uninstall.sh
 }
 
 # --- remnawave CLI wrappers ---------------------------------------------
 remnawave_get() {
-  local base=https://github.com/DigneZzZ/remnawave-scripts/raw/main s
-  for s in remnawave remnanode selfsteal wtm; do
-    curl -fsSL "$base/$s.sh" -o "/usr/local/bin/$s"
-    chmod 755 "/usr/local/bin/$s"
-  done
+  local base=https://raw.githubusercontent.com/DigneZzZ/remnawave-scripts/87f8556da419d784358ded589f603b98d072a225
+  local s sha tmp; tmp=$(mktemp)
+  while read -r s sha; do
+    fetch_pinned "$base/$s.sh" "$sha" "$tmp" || return 1
+    install -m 755 "$tmp" "/usr/local/bin/$s"
+  done <<'EOF'
+remnawave a6a727d6a13865a0d3525abb4cdc2bf3343d1927899efa4d2c34a53307227c08
+remnanode 2be3cf274bb882d9297be40f4ae870466a20428ea15b812256902ff21dfbda01
+selfsteal d89c014430986aba124a436d5a999cbe38fbdc9709dfca59edb62804a529a9d0
+wtm 7440fd1393521e67503c6a10f1926a68eaef866f03bfc9317a86f2be87ef028d
+EOF
+  rm -f "$tmp"
 }
 
 remnawave_install() {
@@ -993,9 +1009,12 @@ sshd_ports() {
 # without this docker writes ACCEPT straight into FORWARD and every published
 # container port is reachable regardless of ufw
 ufw_docker_get() {
+  local tmp; tmp=$(mktemp)
   # chained: called as `step ... || warn`, where bash ignores set -e
-  curl -fsSL -o /usr/local/bin/ufw-docker https://github.com/chaifeng/ufw-docker/raw/master/ufw-docker \
-    && chmod 755 /usr/local/bin/ufw-docker \
+  fetch_pinned https://raw.githubusercontent.com/chaifeng/ufw-docker/020a8699f95592561f254d8d4ad1bb40d401dfc7/ufw-docker \
+    643e56b080567c567b4aa28650196849b2a2da5dd0473fd3e5216b0886035ab0 "$tmp" \
+    && install -m 755 "$tmp" /usr/local/bin/ufw-docker \
+    && rm -f "$tmp" \
     && ufw-docker install || return 1
   systemctl restart ufw || true
 }
@@ -1241,9 +1260,20 @@ EOF
 }
 
 # --- crowdsec (opt-in) --------------------------------------------------
+crowdsec_repo() {
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://packagecloud.io/crowdsec/crowdsec/gpgkey \
+    | gpg --dearmor -o /etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg --yes
+  chmod a+r /etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg
+  # same file names as their installer, so a box that already ran it gets no duplicate source
+  echo "deb [signed-by=/etc/apt/keyrings/crowdsec_crowdsec-archive-keyring.gpg] \
+https://packagecloud.io/crowdsec/crowdsec/any/ any main" > /etc/apt/sources.list.d/crowdsec_crowdsec.list
+  apt-get update -qq
+}
+
 crowdsec_install() {
   log "crowdsec"
-  run_remote https://install.crowdsec.net
+  step "crowdsec apt repo" crowdsec_repo
   step "crowdsec + firewall bouncer" apt-get install -y -qq crowdsec crowdsec-firewall-bouncer-iptables
   warn "crowdsec and fail2ban both ban ssh brute force — running both is redundant but harmless. Drop fail2ban with: systemctl disable --now fail2ban"
 }
@@ -1289,7 +1319,7 @@ steps_of() {
   case $1 in
     base) echo 3;; docker) echo 3;; python) echo 1;; fetch) echo 4;;
     motd) echo 1;; ssh) echo 1;; remnawave) echo 1;; speedtest) echo 1;;
-    firewall) echo 2;; sshd) echo 1;; crowdsec) echo 1;; *) echo 0;;
+    firewall) echo 2;; sshd) echo 1;; crowdsec) echo 2;; *) echo 0;;
   esac
 }
 
