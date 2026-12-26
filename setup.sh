@@ -1255,7 +1255,8 @@ verify() {
   systemctl is-active --quiet fail2ban && echo "  ok   fail2ban    active" || echo "  --   fail2ban    inactive"
   [ "$(sshd -T 2>/dev/null | awk '/^passwordauthentication /{print $2}')" = no ] \
     && echo "  ok   sshd        password auth off" || echo "  --   sshd        password auth still on"
-  [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = bbr ] \n    && echo "  ok   bbr         congestion control active" || echo "  --   bbr         not active"
+  [ "$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)" = bbr ] \
+    && echo "  ok   bbr         congestion control active" || echo "  --   bbr         not active"
   systemctl is-active --quiet wg-quick@warp && echo "  ok   warp        active" || echo "  --   warp        not installed/inactive"
   [ -x /usr/local/bin/remnanode ] && echo "  ok   remnawave   CLIs present" || echo "  --   remnawave   not installed"
   return $rc
