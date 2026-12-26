@@ -974,9 +974,10 @@ sshd_ports() {
 # without this docker writes ACCEPT straight into FORWARD and every published
 # container port is reachable regardless of ufw
 ufw_docker_get() {
-  curl -fsSL -o /usr/local/bin/ufw-docker https://github.com/chaifeng/ufw-docker/raw/master/ufw-docker
-  chmod 755 /usr/local/bin/ufw-docker
-  ufw-docker install
+  # chained: called as `step ... || warn`, where bash ignores set -e
+  curl -fsSL -o /usr/local/bin/ufw-docker https://github.com/chaifeng/ufw-docker/raw/master/ufw-docker \
+    && chmod 755 /usr/local/bin/ufw-docker \
+    && ufw-docker install || return 1
   systemctl restart ufw || true
 }
 
@@ -1249,7 +1250,8 @@ verify() {
   [ -f "$TARGET_HOME/.ssh/id_ed25519.pub" ] || { printf '  \033[31mMISS\033[0m github ssh key\n'; rc=1; }
   # opt-in sections: reported, never counted as failures
   ufw status 2>/dev/null | grep -q '^Status: active' && echo "  ok   ufw         active" || echo "  --   ufw         inactive"
-  [ -x /usr/local/bin/ufw-docker ] && echo "  ok   ufw-docker  installed" || echo "  --   ufw-docker  missing (docker bypasses ufw)"
+  [ -x /usr/local/bin/ufw-docker ] && grep -qs '^# BEGIN UFW AND DOCKER' /etc/ufw/after.rules \
+    && echo "  ok   ufw-docker  installed" || echo "  --   ufw-docker  not active (docker bypasses ufw)"
   systemctl is-active --quiet fail2ban && echo "  ok   fail2ban    active" || echo "  --   fail2ban    inactive"
   [ "$(sshd -T 2>/dev/null | awk '/^passwordauthentication /{print $2}')" = no ] \
     && echo "  ok   sshd        password auth off" || echo "  --   sshd        password auth still on"
